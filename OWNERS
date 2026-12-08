@@ -1,9 +1,12 @@
 reviewers:
+  - anuragthehatter
   - arghosh93
   - arkadeepsen
+  - asood-rh
   - bpickard22
   - danwinship
   - jcaamano
+  - jechen0648
   - jluhrsen
   - kyrtapz
   - marty-power
@@ -12,6 +15,7 @@ reviewers:
   - pperiyasamy
   - taanyas
   - tssurya
+  - weliang1
 approvers:
   - abhat
   - jcaamano
