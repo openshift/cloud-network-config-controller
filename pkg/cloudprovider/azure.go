@@ -44,6 +44,95 @@ const (
 	defaultAzureOperationTimeout = 10 * time.Second
 )
 
+// maxAzureBatchSize bounds how many IPs a single Azure NIC update carries.
+// Azure supports 1 primary plus 255 secondary IP configurations per NIC, so
+// larger pending sets are split into successive updates.
+const maxAzureBatchSize = 255
+
+const (
+	batchOpAssign  = "assign"
+	batchOpRelease = "release"
+)
+
+// ipBatchEntry is one pending IP operation inside a batch. Callers block on
+// done until the drain loop delivers its result. op records whether the
+// operation is an assign or a release.
+type ipBatchEntry struct {
+	ip   net.IP
+	done chan error
+	op   string
+}
+
+// azureBatchQueue holds pending IP operations per node, in arrival order.
+// It is drained by the caller that wins the node lock: while one caller
+// performs an Azure NIC read-modify-write, arrivals queue up and are picked
+// up by the drain loop when the update completes. Keeping one queue per node
+// (rather than per operation type) preserves the arrival order between
+// assigns and releases, which matters for a same-IP release-then-assign
+// sequence on the same node.
+type azureBatchQueue struct {
+	mu      sync.Mutex
+	pending map[string][]ipBatchEntry
+}
+
+func newAzureBatchQueue() *azureBatchQueue {
+	return &azureBatchQueue{
+		pending: make(map[string][]ipBatchEntry),
+	}
+}
+
+func (q *azureBatchQueue) enqueue(node string, entry ipBatchEntry) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.pending[node] = append(q.pending[node], entry)
+}
+
+// take removes and returns pending entries for the given node, in arrival
+// order, capped at maxAzureBatchSize so every executor call stays within the
+// NIC limit. Returns nil when the queue is empty.
+func (q *azureBatchQueue) take(node string) []ipBatchEntry {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	entries := q.pending[node]
+	if len(entries) == 0 {
+		return nil
+	}
+	if len(entries) > maxAzureBatchSize {
+		batch := entries[:maxAzureBatchSize]
+		q.pending[node] = entries[maxAzureBatchSize:]
+		return batch
+	}
+	delete(q.pending, node)
+	return entries
+}
+
+// drainAll removes and returns every pending entry for the given node. Used
+// when a node is deleted: callers waiting on those entries must not block
+// forever, so the entries are failed eagerly.
+func (q *azureBatchQueue) drainAll(node string) []ipBatchEntry {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := q.pending[node]
+	delete(q.pending, node)
+	return out
+}
+
+// consecutiveRuns splits a batch of pending entries into maximal runs of the
+// same operation, preserving arrival order. Each run is small enough to fit
+// a single Azure NIC update.
+func consecutiveRuns(batch []ipBatchEntry) [][]ipBatchEntry {
+	var runs [][]ipBatchEntry
+	for _, entry := range batch {
+		n := len(runs)
+		if n > 0 && runs[n-1][0].op == entry.op {
+			runs[n-1] = append(runs[n-1], entry)
+			continue
+		}
+		runs = append(runs, []ipBatchEntry{entry})
+	}
+	return runs
+}
+
 // Azure implements the API wrapper for talking
 // to the Azure cloud API
 type Azure struct {
@@ -56,6 +145,7 @@ type Azure struct {
 	networkClient        *armnetwork.InterfacesClient
 	nodeMapLock          sync.Mutex
 	nodeLockMap          map[string]*sync.Mutex
+	batchQueue           *azureBatchQueue
 }
 
 type azureCredentialsConfig struct {
@@ -170,110 +260,244 @@ func (a *Azure) initCredentials() error {
 		return fmt.Errorf("failed to initialize new VirtualNetworksClient: %w", err)
 	}
 
+	a.batchQueue = newAzureBatchQueue()
 	return nil
 }
 
+// AssignPrivateIP assigns the given IP address to the node's primary
+// network interface. Operations are accumulated per node and flushed by the
+// caller that wins the node lock: while one caller performs the Azure
+// read-modify-write, arrivals queue up in the pending list and are executed
+// as a single NIC update by the drain loop. Azure rejects concurrent updates
+// against the same interface, so the node lock is held for the whole drain.
+// A caller that loses the race waits on its done channel; in the steady
+// state (no update in flight) the caller's own operation is executed
+// immediately, so an isolated single-IP assignment pays no batching delay.
 func (a *Azure) AssignPrivateIP(ip net.IP, node *corev1.Node) error {
-	ipc := ip.String()
-	klog.Infof("Acquiring node lock for assigning ip address, node: %s, ip: %s", node.Name, ipc)
-	nodeLock := a.getNodeLock(node.Name)
-	nodeLock.Lock()
-	defer nodeLock.Unlock()
-	instance, err := a.getInstance(node)
-	if err != nil {
-		return fmt.Errorf("error while retrieving instance details from Azure: %w", err)
-	}
-	networkInterfaces, err := a.getNetworkInterfaces(instance)
-	if err != nil {
-		return fmt.Errorf("error while retrieving interface details from Azure: %w", err)
-	}
-	if networkInterfaces[0].Properties == nil {
-		return fmt.Errorf("nil network interface properties")
-	}
-	applicationSecurityGroups := networkInterfaces[0].Properties.IPConfigurations[0].Properties.ApplicationSecurityGroups
-
-	// Perform the operation against the first interface listed, which will be
-	// the primary interface (if it's defined as such) or the first one returned
-	// following the order Azure specifies.
-	networkInterface := networkInterfaces[0]
-	// Assign the IP
-	ipConfigurations := networkInterface.Properties.IPConfigurations
-	name := fmt.Sprintf("%s_%s", node.Name, ipc)
-	untrue := false
-
-	newIPConfiguration := &armnetwork.InterfaceIPConfiguration{
-		Name: &name,
-		Properties: &armnetwork.InterfaceIPConfigurationPropertiesFormat{
-			PrivateIPAddress:          &ipc,
-			PrivateIPAllocationMethod: ptr.To(armnetwork.IPAllocationMethodStatic),
-			Subnet:                    networkInterface.Properties.IPConfigurations[0].Properties.Subnet,
-			Primary:                   &untrue,
-			ApplicationSecurityGroups: applicationSecurityGroups,
-		},
-	}
-	for _, ipCfg := range ipConfigurations {
-		if ptr.Deref(ipCfg.Properties.PrivateIPAddress, "") == ipc {
-			json, err := ipCfg.MarshalJSON()
-			if err != nil {
-				klog.Errorf("Failed to marshall the ip configuration: %v", err)
-			}
-			klog.Warningf("IP: %s is already assigned to node: %s with the ip configuration: %s", ipc, node.Name, json)
-			return ErrAlreadyExistingIP
-		}
-	}
-	ipConfigurations = append(ipConfigurations, newIPConfiguration)
-	networkInterface.Properties.IPConfigurations = ipConfigurations
-	// Send the request
-	klog.Warningf("Egress IP %s will have no outbound connectivity except for the infrastructure subnet: "+
-		"omitting backend address pool when adding secondary IP", ipc)
-	poller, err := a.createOrUpdate(networkInterface)
-	if err != nil {
-		return fmt.Errorf("error while updating network interface: %w", err)
-	}
-	return a.waitForCompletion(poller)
+	return a.enqueueAndDrain(batchOpAssign, ip, node)
 }
 
-func (a *Azure) ReleasePrivateIP(ip net.IP, node *corev1.Node) error {
-	klog.Infof("Acquiring node lock for releasing ip address, node: %s, ip: %s", node.Name, ip.String())
+// enqueueAndDrain implements per-node op batching against a single Azure NIC.
+// Azure rejects concurrent updates against the same interface, so the
+// per-node mutex is used as the handoff for queued work: whoever holds the
+// lock drains the queue in arrival order, executing maximal runs of one
+// operation per NIC update, including ops that were enqueued while the
+// previous update was in flight. Callers that lose the race block on the
+// lock, and any of their work that arrived during the holder's drain has
+// already been executed by the time they acquire it.
+func (a *Azure) enqueueAndDrain(op string, ip net.IP, node *corev1.Node) error {
+	entry := ipBatchEntry{ip: ip, done: make(chan error, 1), op: op}
+	a.batchQueue.enqueue(node.Name, entry)
+
 	nodeLock := a.getNodeLock(node.Name)
 	nodeLock.Lock()
+	batch := a.batchQueue.take(node.Name)
+	// Multiple entries queued: drain them in the background. This caller
+	// returns as soon as its own entry has been executed, instead of
+	// waiting for every run in the batch to complete. The goroutine owns
+	// the node lock and releases it once the queue is empty.
+	if len(batch) > 1 {
+		go func() {
+			defer nodeLock.Unlock()
+			a.drain(node, batch)
+		}()
+		return <-entry.done
+	}
 	defer nodeLock.Unlock()
+	a.drain(node, batch)
+	return <-entry.done
+}
+
+// drain keeps draining the queue until it is empty; the caller holds the
+// node lock. It is released either by the caller (defer) or by the goroutine.
+func (a *Azure) drain(node *corev1.Node, batch []ipBatchEntry) {
+	for len(batch) > 0 {
+		for _, run := range consecutiveRuns(batch) {
+			ips := make([]net.IP, len(run))
+			for i, e := range run {
+				ips[i] = e.ip
+			}
+			var errs []error
+			if run[0].op == batchOpAssign {
+				errs = a.assignIPConfigs(ips, node)
+			} else {
+				errs = a.releaseIPConfigs(ips, node)
+			}
+			for i, e := range run {
+				e.done <- errs[i]
+			}
+		}
+		batch = a.batchQueue.take(node.Name)
+	}
+}
+
+func (a *Azure) assignIPConfigs(ips []net.IP, node *corev1.Node) []error {
+	errs := make([]error, len(ips))
+	failAll := func(err error) []error {
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
+
 	instance, err := a.getInstance(node)
 	if err != nil {
-		return fmt.Errorf("error while retrieving instance details from Azure: %w", err)
+		return failAll(fmt.Errorf("error while retrieving instance details from Azure: %w", err))
 	}
 	networkInterfaces, err := a.getNetworkInterfaces(instance)
 	if err != nil {
-		return fmt.Errorf("error while retrieving interface details from Azure: %w", err)
+		return failAll(fmt.Errorf("error while retrieving interface details from Azure: %w", err))
 	}
-	// Perform the operation against the first interface listed, which will be
-	// the primary interface (if it's defined as such) or the first one returned
-	// following the order Azure specifies.
+	if networkInterfaces[0].Properties == nil {
+		return failAll(fmt.Errorf("nil network interface properties"))
+	}
+
 	networkInterface := networkInterfaces[0]
-	// Release the IP
-	keepIPConfiguration := []*armnetwork.InterfaceIPConfiguration{}
-	ipAssigned := false
-	if networkInterface.Properties == nil {
-		return fmt.Errorf("nil network interface properties")
+	applicationSecurityGroups := networkInterface.Properties.IPConfigurations[0].Properties.ApplicationSecurityGroups
+
+	existingIPs := make(map[string]bool, len(networkInterface.Properties.IPConfigurations))
+	for _, ipCfg := range networkInterface.Properties.IPConfigurations {
+		existingIPs[ptr.Deref(ipCfg.Properties.PrivateIPAddress, "")] = true
 	}
-	for _, ipConfiguration := range networkInterface.Properties.IPConfigurations {
-		if assignedIP := net.ParseIP(ptr.Deref(ipConfiguration.Properties.PrivateIPAddress, "")); assignedIP != nil && !assignedIP.Equal(ip) {
-			keepIPConfiguration = append(keepIPConfiguration, ipConfiguration)
-		} else if assignedIP != nil && assignedIP.Equal(ip) {
-			ipAssigned = true
+
+	needsUpdate := []int{}
+	appendedIPs := make(map[string]bool, len(ips))
+	for i, ip := range ips {
+		ipc := ip.String()
+		if existingIPs[ipc] {
+			klog.Warningf("IP: %s is already assigned to node: %s", ipc, node.Name)
+			errs[i] = ErrAlreadyExistingIP
+			continue
 		}
+		if appendedIPs[ipc] {
+			// Duplicate within the batch: the first occurrence is already
+			// being added to the NIC, so this one rides along with the same
+			// update.
+			needsUpdate = append(needsUpdate, i)
+			continue
+		}
+		appendedIPs[ipc] = true
+		name := fmt.Sprintf("%s_%s", node.Name, ipc)
+		untrue := false
+		networkInterface.Properties.IPConfigurations = append(networkInterface.Properties.IPConfigurations,
+			&armnetwork.InterfaceIPConfiguration{
+				Name: &name,
+				Properties: &armnetwork.InterfaceIPConfigurationPropertiesFormat{
+					PrivateIPAddress:          &ipc,
+					PrivateIPAllocationMethod: ptr.To(armnetwork.IPAllocationMethodStatic),
+					Subnet:                    networkInterface.Properties.IPConfigurations[0].Properties.Subnet,
+					Primary:                   &untrue,
+					ApplicationSecurityGroups: applicationSecurityGroups,
+				},
+			})
+		needsUpdate = append(needsUpdate, i)
 	}
-	// Short-circuit if the IP never existed to begin with
-	if !ipAssigned {
-		return ErrNonExistingIP
+
+	if len(needsUpdate) == 0 {
+		return errs
 	}
-	networkInterface.Properties.IPConfigurations = keepIPConfiguration
-	// Send the request
+
+	batchIPs := make([]string, 0, len(needsUpdate))
+	for _, i := range needsUpdate {
+		batchIPs = append(batchIPs, ips[i].String())
+		klog.Warningf("Egress IP %s will have no outbound connectivity except for the infrastructure subnet: "+
+			"omitting backend address pool when adding secondary IP", ips[i].String())
+	}
+	klog.Infof("Batch assigning %d IPs to node %s: %v", len(needsUpdate), node.Name, batchIPs)
+
 	poller, err := a.createOrUpdate(networkInterface)
 	if err != nil {
-		return fmt.Errorf("error while updating network interface: %w", err)
+		for _, i := range needsUpdate {
+			errs[i] = fmt.Errorf("error while updating network interface: %w", err)
+		}
+		return errs
 	}
-	return a.waitForCompletion(poller)
+	err = a.waitForCompletion(poller)
+	for _, i := range needsUpdate {
+		errs[i] = err
+	}
+	return errs
+}
+
+// ReleasePrivateIP releases the given IP address from the node's primary
+// network interface. Batching semantics are identical to AssignPrivateIP:
+// the caller that wins the node lock drains the pending release queue into a
+// single Azure NIC update.
+func (a *Azure) ReleasePrivateIP(ip net.IP, node *corev1.Node) error {
+	return a.enqueueAndDrain(batchOpRelease, ip, node)
+}
+
+func (a *Azure) releaseIPConfigs(ips []net.IP, node *corev1.Node) []error {
+	errs := make([]error, len(ips))
+	failAll := func(err error) []error {
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
+
+	instance, err := a.getInstance(node)
+	if err != nil {
+		return failAll(fmt.Errorf("error while retrieving instance details from Azure: %w", err))
+	}
+	networkInterfaces, err := a.getNetworkInterfaces(instance)
+	if err != nil {
+		return failAll(fmt.Errorf("error while retrieving interface details from Azure: %w", err))
+	}
+	networkInterface := networkInterfaces[0]
+	if networkInterface.Properties == nil {
+		return failAll(fmt.Errorf("nil network interface properties"))
+	}
+
+	releaseSet := make(map[string]bool, len(ips))
+	for _, ip := range ips {
+		releaseSet[ip.String()] = true
+	}
+
+	keepIPConfiguration := []*armnetwork.InterfaceIPConfiguration{}
+	removedIPs := make(map[string]bool, len(ips))
+	for _, ipConfiguration := range networkInterface.Properties.IPConfigurations {
+		assignedIP := net.ParseIP(ptr.Deref(ipConfiguration.Properties.PrivateIPAddress, ""))
+		if assignedIP != nil && releaseSet[assignedIP.String()] {
+			removedIPs[assignedIP.String()] = true
+		} else {
+			keepIPConfiguration = append(keepIPConfiguration, ipConfiguration)
+		}
+	}
+
+	needsUpdate := []int{}
+	for i, ip := range ips {
+		if !removedIPs[ip.String()] {
+			klog.Warningf("IP: %s is not assigned to node: %s", ip.String(), node.Name)
+			errs[i] = ErrNonExistingIP
+		} else {
+			needsUpdate = append(needsUpdate, i)
+		}
+	}
+
+	if len(needsUpdate) == 0 {
+		return errs
+	}
+
+	batchIPs := make([]string, 0, len(needsUpdate))
+	for _, i := range needsUpdate {
+		batchIPs = append(batchIPs, ips[i].String())
+	}
+	klog.Infof("Batch releasing %d IPs from node %s: %v", len(needsUpdate), node.Name, batchIPs)
+
+	networkInterface.Properties.IPConfigurations = keepIPConfiguration
+	poller, err := a.createOrUpdate(networkInterface)
+	if err != nil {
+		for _, i := range needsUpdate {
+			errs[i] = fmt.Errorf("error while updating network interface: %w", err)
+		}
+		return errs
+	}
+	err = a.waitForCompletion(poller)
+	for _, i := range needsUpdate {
+		errs[i] = err
+	}
+	return errs
 }
 
 func (a *Azure) GetNodeEgressIPConfiguration(node *corev1.Node, cpicIPs sets.Set[string]) ([]*NodeEgressIPConfiguration, error) {
@@ -659,6 +883,13 @@ func (a *Azure) getNodeLock(nodeName string) *sync.Mutex {
 }
 
 func (a *Azure) CleanupNode(nodeName string) {
+	// Fail any pending batches for this node so callers blocked on them do not
+	// wait forever. Node deletion implies the Azure NIC is gone with it.
+	err := fmt.Errorf("node %q was deleted before the batch completed", nodeName)
+	for _, entry := range a.batchQueue.drainAll(nodeName) {
+		entry.done <- err
+	}
+
 	a.nodeMapLock.Lock()
 	defer a.nodeMapLock.Unlock()
 	delete(a.nodeLockMap, nodeName)
